@@ -114,6 +114,21 @@
       #keys .km-scope { display: flex; gap: 16px; font-size: 13px; }
       #keys .km-buttons { display: flex; gap: 8px; justify-content: flex-end; }
       #keys .km-buttons .primary { border-color: var(--accent); color: var(--accent); }
+      /* touch buttons (src/touchkeys.mjs, the Touch buttons mod) */
+      #stage.tk-tall { align-items: start; }
+      .tk-layer { position: absolute; inset: 0; z-index: 4; pointer-events: none; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+      .tk-layer.tk-editing { pointer-events: auto; background: rgba(0, 0, 0, 0.3); }
+      .tk-btn { position: absolute; transform: translate(-50%, -50%); display: grid; place-items: center; border-radius: 50%; pointer-events: auto; touch-action: none; opacity: var(--tk-opacity, 0.5); background: rgba(255, 255, 255, 0.15); border: 2px solid rgba(255, 255, 255, 0.8); color: #fff; font-weight: 600; line-height: 1; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+      .tk-btn.tk-down { background: rgba(255, 255, 255, 0.55); }
+      .tk-editing .tk-btn { opacity: 1; border-style: dashed; cursor: move; }
+      .tk-editing .tk-btn.tk-selected { border-style: solid; border-color: var(--accent); }
+      .tk-panel { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 7; width: min(460px, calc(100% - 16px)); display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45); font-size: 13px; }
+      .tk-head { display: flex; align-items: center; justify-content: space-between; }
+      .tk-title { font-weight: 600; font-size: 15px; }
+      .tk-about { color: var(--muted); font-size: 12px; }
+      .tk-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+      .tk-field { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+      #touchbtn.on { border-color: var(--accent); }
       /* save states (src/statepanel.mjs) */
       .st-panel { position: absolute; top: 12px; right: 12px; z-index: 5; width: min(420px, calc(100% - 24px)); max-height: calc(100% - 24px); display: flex; flex-direction: column; gap: 8px; padding: 12px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45); font-size: 13px; }
       .st-head { display: flex; align-items: center; justify-content: space-between; }
@@ -165,6 +180,7 @@
         <button id="modsbtn" title="Change the game before it starts (restarts it)" hidden>Mods</button>
         <button id="keysbtn" title="Keys you press reach the game as other keys">Keys</button>
         <button id="statesbtn" title="Save states (the Save states mod)" hidden>States</button>
+        <button id="touchbtn" title="Touch buttons: move them, add or remove them, choose their keys (the Touch buttons mod)" hidden>Buttons</button>
         <button id="statsbtn" title="Frame rate, frame time and input latency">Stats</button>
         <button id="logbtn">Log</button>
         <button id="fs" title="F4">Fullscreen</button>
@@ -185,6 +201,7 @@
       import { deleteGame, deleteSaves, exportSaves, listGames, loadGame, loadSaves, openSaves, parseSaves, storeGame, storeSaves } from './src/saves.mjs';
       import { editKeymap, loadKeymap } from './src/keymap.mjs';
       import { statesPanel } from './src/statepanel.mjs';
+      import { touchKeys } from './src/touchkeys.mjs';
       import { playGame } from './src/player.mjs';
       import { loadChoices, modsFor, saveChoices, selectedMods } from './src/mods.mjs';
 
@@ -669,6 +686,12 @@
           const b = document.getElementById('statesbtn');
           b.hidden = false;
           b.onclick = () => statesUi.toggle();
+        }
+        if (modChoices.TouchKeys?.on) {
+          const b = document.getElementById('touchbtn');
+          const touch = touchKeys({ mount: document.getElementById('stage'), onEdit: (on) => b.classList.toggle('on', on) });
+          b.hidden = false;
+          b.onclick = () => touch.edit();
         }
         // &keytest=ms:code:1|0,...: real key events at those times (tests of the input path)
         for (const k of (q.get('keytest') ?? '').split(',').filter(Boolean)) {

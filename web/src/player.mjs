@@ -7,6 +7,8 @@ import { KEYS } from './keys.mjs';
 /** Keys the page keeps from the browser while a game plays (the game needs them). */
 const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|Digit|Escape|Numpad|Page|Home|End|Insert|Delete)/;
 
+const clampVolume = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) : 1);
+
 /**
  * Starts `game` in `canvas` (not yet transferred to a worker).
  * @param {object} o
@@ -18,6 +20,7 @@ const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|D
  * @param {Record<string, () => void>} [o.pageKeys]  keys the page handles itself, never sent to the game
  * @param {number} [o.epoch]  the date the game sees (Unix seconds; default now)
  * @param {boolean} [o.persist]  keep the game's saves in this browser (default true)
+ * @param {number} [o.volume]  the sound's volume, 0 to 1 (default 1; setVolume changes it)
  * @param {boolean} [o.saveStates]  save states (state-store.mjs): the returned `states`
  *   saves and loads them (statepanel.mjs is a page's list of them)
  * @param {boolean} [o.instantLoad]  with save states: a second copy of the game waits,
@@ -33,7 +36,7 @@ const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|D
  * '' for OK, Yes or Ignore, null to cancel, for No or Abort; the browser's
  * alert/prompt/confirm without it).
  * onStateStored(slot, error) (a save state is in the browser's storage, or could not be).
- * @returns {{worker: Worker, setKeymap(map): void, soundStats(): Promise<string | null>, flushSaves(): Promise<void>, stop(): void, states: object | null}}
+ * @returns {{worker: Worker, setKeymap(map): void, setVolume(v: number): void, soundStats(): Promise<string | null>, flushSaves(): Promise<void>, stop(): void, states: object | null}}
  */
 export function playGame(o) {
   const { game, local = false, canvas, modChoices = {}, pageKeys = {} } = o;
@@ -57,33 +60,41 @@ export function playGame(o) {
 
   // Sound starts with the first user gesture (browser autoplay rules); o.audio starts it
   // without one (tests, with autoplay allowed). Each copy has its ring; the one playing is
-  // heard.
+  // heard, through `gain` (the volume).
   let ctx = null;
+  let gain = null;
+  let volume = clampVolume(o.volume ?? 1);
   let audioStarted = false;
   const latency = () => Math.max(0.015, (ctx.baseLatency || 0) + 0.01); // as low as the system allows
   const attachAudio = (c) => {
     if (!ctx || c.node || !c.audio) return;
     // the queue starts at what the system's audio period needs (see the worklet)
     c.node = new AudioWorkletNode(ctx, 'ring-player', { outputChannelCount: [2], processorOptions: { sab: c.audio.sab, frames: c.audio.frames, latency: latency() } });
-    if (c === cur) c.node.connect(ctx.destination);
+    if (c === cur) c.node.connect(gain);
     // Skip what piled up before the user enabled sound.
     const idx = new Int32Array(c.audio.sab, 0, 2);
     Atomics.store(idx, 1, Atomics.load(idx, 0));
   };
   const startAudio = async () => {
+    // A touch's pointerdown is no user gesture to the browser (its pointerup and touchend
+    // are): a context made then waits, suspended, and the next gesture resumes it.
+    if (ctx?.state === 'suspended') return void ctx.resume().catch(() => {});
     if (audioStarted || !cur?.audio) return;
     audioStarted = true;
     try {
       ctx = new AudioContext({ sampleRate: cur.audio.rate, latencyHint: 0.005 });
+      gain = new GainNode(ctx, { gain: volume });
+      gain.connect(ctx.destination);
+      ctx.onstatechange = () => o.onSoundPending?.(ctx.state === 'suspended');
       await ctx.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url));
       for (const c of copies) attachAudio(c);
-      o.onSoundPending?.(false);
+      o.onSoundPending?.(ctx.state === 'suspended');
     } catch (e) {
       audioStarted = false;
       o.onLog?.(`audio failed: ${e}`);
     }
   };
-  for (const t of ['pointerdown', 'keydown']) listen(window, t, startAudio);
+  for (const t of ['pointerdown', 'pointerup', 'touchend', 'keydown']) listen(window, t, startAudio);
   // flushSaves's waiting calls, by id; save states made and not yet stored (a big one
   // takes seconds to compress), and who waits for them
   const flushes = new Map();
@@ -269,7 +280,7 @@ export function playGame(o) {
         if (k === c) {
           const idx = new Int32Array(k.audio.sab, 0, 2);
           Atomics.store(idx, 1, Atomics.load(idx, 0));
-          k.node.connect(ctx.destination);
+          k.node.connect(gain);
         }
       }
     }
@@ -477,6 +488,11 @@ export function playGame(o) {
     /** A new key map, from the next key press on (held keys are released as they went down). */
     setKeymap(map) {
       keymap = map ?? {};
+    },
+    /** The sound's volume: 0 (silent) to 1 (as the game plays it). */
+    setVolume(v) {
+      volume = clampVolume(v);
+      if (gain) gain.gain.setTargetAtTime(volume, ctx.currentTime, 0.015);
     },
     soundStats,
     states,

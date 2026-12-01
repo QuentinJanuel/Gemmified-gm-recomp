@@ -176,7 +176,7 @@ the embedding site's `onPrompt`).
 A site can run games on its own pages. `web/src/player.mjs` exports `playGame(...)`, which:
 - starts a game in a canvas;
 - feeds it the page's keyboard, mouse and controllers;
-- plays its sound;
+- plays its sound, at the volume the page sets (`volume`, `setVolume`);
 - reports what happens through callbacks: the game's resolution, its log, saves stored, the game ending.
 
 The page around it decides the rest: layout, buttons, where saves go. Other modules help:
@@ -185,6 +185,7 @@ The page around it decides the rest: layout, buttons, where saves go. Other modu
 - `saves.mjs`: saves in IndexedDB, and exporting them.
 - `mods.mjs`: mod choices.
 - `statepanel.mjs`: the save-state list over a game (with `playGame`'s `saveStates`; `state-store.mjs` keeps the states).
+- `touchkeys.mjs`: on-screen buttons that press keys, for touch screens (the Touch buttons mod), with their layout editor.
 
 The modules find their files by relative paths. `web/tools/bundle.sh <dir>` collects everything into one directory, which can be served under any path:
 - the modules;
@@ -193,7 +194,7 @@ The modules find their files by relative paths. `web/tools/bundle.sh <dir>` coll
 - the system DLLs;
 - the mods' files.
 
-The page that loads it must be cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, and `Cross-Origin-Embedder-Policy: require-corp` or `credentialless`). [fangame-archive](https://github.com/KurathSec/fangame-archive)'s `/play/` page is an example. It downloads a game from the catalog, imports it once, and keeps its saves in the player's account.
+The page that loads it must be cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, and `Cross-Origin-Embedder-Policy: require-corp` or `credentialless`). Safari, and so every browser on an iPhone or iPad, has only `require-corp`. [fangame-archive](https://github.com/KurathSec/fangame-archive)'s `/play/` page is an example. It downloads a game from the catalog, imports it once, and keeps its saves in the player's account.
 
 ```sh
 web/tools/bundle.sh dist/player && tar -czf gm-recomp-player.tar.gz -C dist/player .

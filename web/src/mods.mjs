@@ -28,6 +28,15 @@ export const MODS = [
     files: [],
   },
   {
+    id: 'TouchKeys',
+    name: 'Touch buttons',
+    about: 'Buttons on the screen that press keys, for phones and tablets (touchkeys.mjs). Their layout, how many there are and the key each presses are yours to set (the Buttons button), kept in this browser for every game.',
+    applies: (e) => !!e,
+    page: true,
+    options: [],
+    files: [],
+  },
+  {
     id: 'debug',
     name: 'Debug mode',
     about: "Turns on the game's debug switch (debugMode and the like), as patcher.rs does.",
