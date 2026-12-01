@@ -376,6 +376,10 @@ export class D3DGL {
 
   textureCreate(id, w, h, levels, fmt, rt) {
     const gl = this.gl;
+    // The batch so far is drawn first: making the texture binds it (and a render target's
+    // framebuffer), and a batch drawn after that read the new, empty texture instead of
+    // its own (a GMS surface made mid-frame wiped what was drawn just before it).
+    this.flush();
     const tex = this.makeTexture();
     // Undefined contents read as transparent black until uploaded or rendered.
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -384,6 +388,9 @@ export class D3DGL {
     const t = { tex, w, h, levels, fmt, uploaded: 1, params: '', fbo: null, depth: null, swz: rt ? 0 : -1, src: null };
     if (rt) Object.assign(t, this.framebuffer(w, h, tex));
     this.textures.set(id, t);
+    // Making a texture doesn't change the render target in Direct3D: the framebuffer the
+    // new one bound goes back to the target's.
+    if (rt && this.back) this.bindTarget(this.target, this.targetW, this.targetH);
     this.keyValid = false;
   }
 
