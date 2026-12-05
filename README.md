@@ -118,6 +118,31 @@ engine allows.
   - GodMode, CrimsonKid and DotKid;
   - DbgHelper: gm8x_fix's patches on GameMaker 8, the sleep margin on GameMaker: Studio;
   - AllowFullscreen, on GameMaker 8 only.
+- **GodMode** also works for GameMaker Studio 2 VM games. Their data is changed in
+  place: the first instruction of the kill function (`gml_Script_scrKillPlayer`,
+  `killPlayer`, `kill_player` or `player_kill`, a function in a script since GameMaker
+  2.3) becomes `exit`.
+- **Teleport** (GameMaker 8, GameMaker: Studio 1.4 VM) adds code to the player
+  object's Step event: a key (T at first) puts the player where the mouse pointer is.
+  GameMaker 8 never sees Tab: its window takes it to move the focus, as on Windows.
+- **Game speed**, **Rapid fire** (every engine) and **Jump cancel** (GameMaker 8) are
+  done by the page too, set while the game plays (`tools.mjs`, kept in this browser):
+  - Game speed: 0.05 to 20 times the game's speed. Real time follows the guest's clock
+    at that rate (`host.mjs` `due`), and the sound plays as fast (higher or lower).
+  - Rapid fire: keys you choose, held, are pressed every so many frames.
+  - Jump cancel: one key does an I Wanna game's two-Shift jump. Left Shift down, Right
+    Shift down and Left Shift up go in one frame, so the game jumps and sees Shift let
+    go in the frame of the jump (lower than a one-frame jump); Right Shift up goes a set
+    number of frames later and cuts the jump a second time. Measured in I wanna be the
+    clear, a double jump rises 4.1 px with the second release 1 frame later, 6.0 px at
+    2, 8.9 px at 4, and 10.9 px cut once (a one-frame jump: 16.2 px). GameMaker:
+    Studio reads the keys once a frame: a Shift pressed and let go in one frame is no
+    press to it (in the YoYoYo engine the player does not jump), so there is no such
+    jump there.
+  The worker presses these keys on the game's frames (`keytools.mjs`), at the first
+  message poll of a frame: a game reads the messages that came during a frame at the
+  start of the next one, so a key let go later in a frame would land in the same frame
+  as one pressed at its start.
 - **Save states** (every engine) are done by the page, not in the game's files: one key
   (F7 at first) saves everything the process is at that moment, another (F8) goes back
   to it exactly. Up to 10 per game are kept in this browser (IndexedDB, compressed); the
@@ -177,6 +202,7 @@ A site can run games on its own pages. `web/src/player.mjs` exports `playGame(..
 - starts a game in a canvas;
 - feeds it the page's keyboard, mouse and controllers;
 - plays its sound, at the volume the page sets (`volume`, `setVolume`);
+- runs it at the speed the page sets (`speed`, `setSpeed`), with rapid fire (`rapid`, `setRapid`) and jump cancel (`jumpCancel`, `setJumpCancel`);
 - reports what happens through callbacks: the game's resolution, its log, saves stored, the game ending.
 
 The page around it decides the rest: layout, buttons, where saves go. Other modules help:
@@ -186,6 +212,7 @@ The page around it decides the rest: layout, buttons, where saves go. Other modu
 - `mods.mjs`: mod choices.
 - `statepanel.mjs`: the save-state list over a game (with `playGame`'s `saveStates`; `state-store.mjs` keeps the states).
 - `touchkeys.mjs`: on-screen buttons that press keys, for touch screens (the Touch buttons mod), with their layout editor.
+- `tools.mjs`: the settings of Game speed, Rapid fire and Jump cancel, and their editors.
 
 The modules find their files by relative paths. `web/tools/bundle.sh <dir>` collects everything into one directory, which can be served under any path:
 - the modules;

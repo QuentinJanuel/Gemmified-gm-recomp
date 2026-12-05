@@ -104,8 +104,9 @@ unsafe extern "C" {
     /// Starts fetching the MIDI SoundFont; it arrives through `soundfont_add`.
     fn soundfont_request();
     /// Hands over the key events the page wrote to the shared input ring since the
-    /// last call (through `input_key`).
-    fn input_drain();
+    /// last call (through `input_key`), and those the page's tools press at `frame`
+    /// (frames presented so far): rapid fire, jump cancel.
+    fn input_drain(frame: u32);
 }
 
 /// Hands the game's file changes to the page (web/src/host.mjs `onSave`): per entry
@@ -422,7 +423,7 @@ impl Machine for Web {
             st.drained = (frame, clock_us);
             st.waited = false;
             st.polls = 0;
-            unsafe { input_drain() };
+            unsafe { input_drain(frame as u32) };
         }
         let mut out = std::mem::take(&mut state().input);
         // a replayed session: each event at the poll it was taken at

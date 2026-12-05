@@ -3,11 +3,16 @@
 // own, or a site that embeds the player) does the rest: layout, buttons, saves.
 
 import { KEYS } from './keys.mjs';
+import { JUMP_CANCEL } from './keytools.mjs';
 
 /** Keys the page keeps from the browser while a game plays (the game needs them). */
 const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|Digit|Escape|Numpad|Page|Home|End|Insert|Delete)/;
 
 const clampVolume = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) : 1);
+/** The game speeds the player takes (the Game speed mod). */
+export const SPEED_MIN = 0.05;
+export const SPEED_MAX = 20;
+const clampSpeed = (v) => (Number.isFinite(+v) && +v > 0 ? Math.min(SPEED_MAX, Math.max(SPEED_MIN, +v)) : 1);
 
 /**
  * Starts `game` in `canvas` (not yet transferred to a worker).
@@ -21,6 +26,15 @@ const clampVolume = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) :
  * @param {number} [o.epoch]  the date the game sees (Unix seconds; default now)
  * @param {boolean} [o.persist]  keep the game's saves in this browser (default true)
  * @param {number} [o.volume]  the sound's volume, 0 to 1 (default 1; setVolume changes it)
+ * @param {number} [o.speed]  the game's speed, SPEED_MIN to SPEED_MAX times its own (the
+ *   Game speed mod; default 1; setSpeed changes it). Its sound plays as fast (higher or lower).
+ * @param {{keys: string[], frames: number}} [o.rapid]  rapid fire (the Rapid fire mod): these
+ *   game keys (KeyboardEvent.code, after the key map), held, are pressed every `frames`
+ *   frames (2 or more); setRapid changes it
+ * @param {{key: string, frames: number}} [o.jumpCancel]  jump cancel (the Jump cancel mod):
+ *   `key` (KeyboardEvent.code, a key you press; not sent to the game) does what two Shift
+ *   keys do by hand in an I Wanna game, the second Shift let go `frames` frames after the
+ *   jump (keytools.mjs); setJumpCancel changes it
  * @param {boolean} [o.saveStates]  save states (state-store.mjs): the returned `states`
  *   saves and loads them (statepanel.mjs is a page's list of them)
  * @param {boolean} [o.instantLoad]  with save states: a second copy of the game waits,
@@ -36,11 +50,14 @@ const clampVolume = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) :
  * '' for OK, Yes or Ignore, null to cancel, for No or Abort; the browser's
  * alert/prompt/confirm without it).
  * onStateStored(slot, error) (a save state is in the browser's storage, or could not be).
- * @returns {{worker: Worker, setKeymap(map): void, setVolume(v: number): void, soundStats(): Promise<string | null>, flushSaves(): Promise<void>, stop(): void, states: object | null}}
+ * @returns {{worker: Worker, setKeymap(map): void, setVolume(v: number): void, setSpeed(v: number): void, setRapid(r): void, setJumpCancel(j): void, soundStats(): Promise<string | null>, flushSaves(): Promise<void>, stop(): void, states: object | null}}
  */
 export function playGame(o) {
   const { game, local = false, canvas, modChoices = {}, pageKeys = {} } = o;
   let keymap = o.keymap ?? {};
+  let speed = clampSpeed(o.speed ?? 1);
+  let rapid = o.rapid ?? null;
+  let jumpCancel = o.jumpCancel ?? null;
   const listeners = [];
   const listen = (target, type, f) => {
     target.addEventListener(type, f);
@@ -65,11 +82,13 @@ export function playGame(o) {
   let gain = null;
   let volume = clampVolume(o.volume ?? 1);
   let audioStarted = false;
+  // (the worklet's script loaded: its nodes can be made)
+  let workletReady = false;
   const latency = () => Math.max(0.015, (ctx.baseLatency || 0) + 0.01); // as low as the system allows
   const attachAudio = (c) => {
-    if (!ctx || c.node || !c.audio) return;
+    if (!ctx || !workletReady || c.node || !c.audio) return;
     // the queue starts at what the system's audio period needs (see the worklet)
-    c.node = new AudioWorkletNode(ctx, 'ring-player', { outputChannelCount: [2], processorOptions: { sab: c.audio.sab, frames: c.audio.frames, latency: latency() } });
+    c.node = new AudioWorkletNode(ctx, 'ring-player', { outputChannelCount: [2], processorOptions: { sab: c.audio.sab, frames: c.audio.frames, latency: latency(), speed } });
     if (c === cur) c.node.connect(gain);
     // Skip what piled up before the user enabled sound.
     const idx = new Int32Array(c.audio.sab, 0, 2);
@@ -87,6 +106,7 @@ export function playGame(o) {
       gain.connect(ctx.destination);
       ctx.onstatechange = () => o.onSoundPending?.(ctx.state === 'suspended');
       await ctx.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url));
+      workletReady = true;
       for (const c of copies) attachAudio(c);
       o.onSoundPending?.(ctx.state === 'suspended');
     } catch (e) {
@@ -170,20 +190,23 @@ export function playGame(o) {
     const sab = new SharedArrayBuffer(8 + 256 * 12 + 256 * 8);
     return { sab, idx: new Int32Array(sab, 0, 2), ev: new Int32Array(sab, 8, 256 * 3), when: new Float64Array(sab, 8 + 256 * 12, 256) };
   };
+  const ringPut = (c, a, b, d, when) => {
+    const { idx, ev, when: times } = c.ring;
+    const wr = Atomics.load(idx, 0);
+    if (((wr - Atomics.load(idx, 1)) | 0) >= 256) return; // the guest is not reading
+    const i = wr & 255;
+    ev.set([a, b, d], i * 3);
+    times[i] = when ?? performance.timeOrigin + performance.now();
+    Atomics.store(idx, 0, (wr + 1) | 0);
+  };
   const sendKeyTo = (c, code, down, numlock, when) => {
     const k = KEYS[code];
     if (!k || !c) return;
     // (the keys this copy has down: released when it stops playing)
     if (down) c.down.set(code, numlock);
     else c.down.delete(code);
-    const { idx, ev, when: times } = c.ring;
-    const wr = Atomics.load(idx, 0);
-    if (((wr - Atomics.load(idx, 1)) | 0) >= 256) return; // the guest is not reading
-    const i = wr & 255;
     // the NumLock state decides what the keypad sends (see the runtime's numpad_key)
-    ev.set([k[0], k[1] | (numlock ? 0x200 : 0), down ? 1 : 0], i * 3);
-    times[i] = when ?? performance.timeOrigin + performance.now();
-    Atomics.store(idx, 0, (wr + 1) | 0);
+    ringPut(c, k[0], k[1] | (numlock ? 0x200 : 0), down ? 1 : 0, when);
   };
   const sendKey = (code, down, numlock, when) => sendKeyTo(cur, code, down, numlock, when);
 
@@ -228,6 +251,9 @@ export function playGame(o) {
       { ...init, role, canvas: offscreen, inputRing: c.ring.sab, statePort: port, capture: main ? o.capture ?? [] : [], script: main ? o.script ?? [] : [], monitor: o.monitor ?? false, replay: main ? o.replay ?? null : null },
       port ? [offscreen, port] : [offscreen],
     );
+    // (the tools: the game's speed and rapid fire)
+    if (speed !== 1) w.postMessage({ type: 'speed', value: speed });
+    if (rapid) w.postMessage({ type: 'rapid', keys: rapid.keys ?? [], frames: rapid.frames });
     copies.push(c);
     return c;
   };
@@ -420,6 +446,12 @@ export function playGame(o) {
         if (type === 'keydown' && !e.repeat) page();
         return;
       }
+      // jump cancel's key, never sent to the game (keytools.mjs)
+      if (jumpCancel?.key === e.code) {
+        e.preventDefault();
+        if (type === 'keydown' && !e.repeat && cur) ringPut(cur, JUMP_CANCEL, Math.max(1, Math.round(jumpCancel.frames) || 1), e.getModifierState?.('NumLock') ? 1 : 0, performance.timeOrigin + e.timeStamp);
+        return;
+      }
       const target = keymap[e.code] ?? e.code;
       if ((GAME_KEYS.test(e.code) || target !== e.code) && !e.metaKey && e.code !== 'F11') e.preventDefault();
       if (e.repeat) return;
@@ -493,6 +525,23 @@ export function playGame(o) {
     setVolume(v) {
       volume = clampVolume(v);
       if (gain) gain.gain.setTargetAtTime(volume, ctx.currentTime, 0.015);
+    },
+    /** The game's speed: SPEED_MIN to SPEED_MAX times its own (its sound too). */
+    setSpeed(v) {
+      speed = clampSpeed(v);
+      for (const c of copies) {
+        c.w.postMessage({ type: 'speed', value: speed });
+        c.node?.port.postMessage({ speed });
+      }
+    },
+    /** Rapid fire: {keys (game keys, KeyboardEvent.code), frames}, or null for none. */
+    setRapid(r) {
+      rapid = r ?? null;
+      for (const c of copies) c.w.postMessage({ type: 'rapid', keys: rapid?.keys ?? [], frames: rapid?.frames ?? 2 });
+    },
+    /** Jump cancel: {key (KeyboardEvent.code), frames}, or null for none. */
+    setJumpCancel(j) {
+      jumpCancel = j ?? null;
     },
     soundStats,
     states,

@@ -88,6 +88,34 @@ pub fn godmode_gm8(g: &mut Gm8) -> Result<Vec<String>> {
     Ok(vec![format!("{n} kill script(s) made to return at once")])
 }
 
+/// Teleport's code, in the player's Step event: its key puts the player where the mouse
+/// is (its fall stopped). `vk`: the key's Windows virtual-key code (T without one).
+fn teleport_code(config: &Value) -> (i64, String) {
+    let vk = config["Key"].as_i64().filter(|k| (1..=255).contains(k)).unwrap_or(0x54);
+    (vk, format!("if (keyboard_check_pressed({vk})) {{ x = mouse_x; y = mouse_y; vspeed = 0; }}"))
+}
+
+/// Teleport: a key puts the player where the mouse is.
+pub fn teleport_gm8(g: &mut Gm8, config: &Value) -> Result<Vec<String>> {
+    let (vk, code) = teleport_code(config);
+    let mut log = Vec::new();
+    let names = g.objects.names()?;
+    for (i, n) in names.iter().enumerate() {
+        let Some(n) = n.as_deref().filter(|n| DOT_PLAYERS.iter().any(|p| p.as_bytes() == *n)) else { continue };
+        let mut o = gm8_object(g, i)?;
+        // a Step event of its own replaces its parent's: that one runs first
+        let own = o.events.get(event::STEP).is_some_and(|l| l.iter().any(|e| e.0 == 0));
+        let src = if own || o.parent < 0 { code.clone() } else { format!("event_inherited();\n{code}") };
+        o.add_code(event::STEP, 0, src.as_bytes());
+        g.objects.entries[i] = Entry::Content(o.content());
+        log.push(format!("object {}: key {vk} puts it at the mouse", String::from_utf8_lossy(n)));
+    }
+    if log.is_empty() {
+        return Err("no player object (player, objPlayer, Player)".into());
+    }
+    Ok(log)
+}
+
 /// AllowFullscreen: F4 switches to full screen (a GameMaker 8 setting).
 pub fn allow_fullscreen_gm8(g: &mut Gm8) -> Result<Vec<String>> {
     let s = g.settings_mut()?;
@@ -170,6 +198,36 @@ pub fn godmode_gms(g: &mut Gms) -> Result<Vec<String>> {
         return Err("no script that kills the player (scrKillPlayer, killPlayer, player_kill, kill_player)".into());
     }
     Ok(vec![format!("{n} kill script(s) made to return at once")])
+}
+
+/// GodMode for a GameMaker Studio 2 game (bytecode, not YYC): its data changed in place,
+/// the kill functions' first instruction an `exit`.
+pub fn godmode_gms2(d: &mut [u8]) -> Result<Vec<String>> {
+    let mut n = 0;
+    for name in KILL_SCRIPTS {
+        if crate::gms::exit_in_place(d, &format!("gml_Script_{name}"))? {
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Err("no function that kills the player (scrKillPlayer, killPlayer, player_kill, kill_player)".into());
+    }
+    Ok(vec![format!("{n} kill function(s) made to return at once")])
+}
+
+/// Teleport, as for GameMaker 8.
+pub fn teleport_gms(g: &mut Gms, config: &Value) -> Result<Vec<String>> {
+    let (vk, code) = teleport_code(config);
+    let mut log = Vec::new();
+    for (obj, name) in g.objects(DOT_PLAYERS)? {
+        let src = if g.has_event(obj, event::STEP, 0)? { code.clone() } else { format!("event_inherited();{code}") };
+        g.add_event_code(obj, event::STEP, 0, &src, "Teleport")?;
+        log.push(format!("object {name}: key {vk} puts it at the mouse"));
+    }
+    if log.is_empty() {
+        return Err("no player object (player, objPlayer, Player)".into());
+    }
+    Ok(log)
 }
 
 /// CrimsonKid, as for GameMaker 8.

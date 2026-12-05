@@ -295,7 +295,8 @@ impl Gms {
         Ok(self.strings[i as usize] + 4)
     }
 
-    /// The VARI entry of built-in instance variable `name` (added if the game never uses it).
+    /// The VARI entry of built-in variable `name` (an instance's or a global one; added if
+    /// the game never uses it).
     fn builtin_var(&mut self, name: &str) -> Result<usize> {
         let new = self.bytecode >= 15;
         if let Some(i) = self.vari.iter().position(|e| (!new || (e.inst == -1 && e.id == -6)) && self.name_at(e.name) == name.as_bytes()) {
@@ -508,6 +509,22 @@ impl Gms {
         self.wr(object as u32 + 16, depth as u32);
     }
 
+    /// Whether an object has event `kind`/`sub` of its own (else its parent's runs).
+    pub fn has_event(&self, object: usize, kind: usize, sub: u32) -> Result<bool> {
+        let vertices = self.rd(object as u32 + 64)? as usize;
+        let outer = object + 80 + 8 * vertices;
+        if kind >= self.rd(outer as u32)? as usize {
+            return Ok(false);
+        }
+        let list = self.rd((outer + 4 + 4 * kind) as u32)?;
+        for i in 0..self.rd(list)? {
+            if self.rd(self.rd(list + 4 + 4 * i)?)? == sub {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Adds `src` (compiled) to the end of an object's event `kind`/`sub` (the event is
     /// added if the object has none; the runner runs one code action per event). `tag`
     /// names new code whose usual name is taken.
@@ -715,33 +732,77 @@ impl Gms {
 
     // ---- the mods' code -------------------------------------------------------------------
 
-    /// Compiles `src`: statements `variable = expression;` and `function(arguments);`, where
-    /// an expression is a number, a built-in instance variable, an asset's name or a call.
+    /// Compiles `src`: statements `variable = expression;`, `function(arguments);` and
+    /// `if (expression) { statements }`, where an expression is a number, a built-in
+    /// variable (an instance's, or a global one such as mouse_x), an asset's name or a call.
     pub fn compile(&mut self, src: &str) -> Result<Vec<Ins>> {
         let toks = tokens(src)?;
         let mut p = 0;
+        let out = self.statements(&toks, &mut p)?;
+        if p < toks.len() {
+            return Err(format!("mod code: unexpected {:?}", toks[p]));
+        }
+        Ok(out)
+    }
+
+    /// Statements up to the end or a `}`.
+    fn statements(&mut self, toks: &[Tok], p: &mut usize) -> Result<Vec<Ins>> {
         let mut out = Vec::new();
-        while p < toks.len() {
-            match (&toks[p], toks.get(p + 1)) {
-                (Tok::Punct(';'), _) => p += 1,
-                (Tok::Ident(n), Some(Tok::Punct('='))) => {
-                    let n = n.clone();
-                    p += 2;
-                    let t = self.expr(&toks, &mut p, &mut out)?;
-                    if !gms_builtins::INSTANCE.contains(&n.as_str()) {
-                        return Err(format!("mod code: {n} is not a built-in instance variable"));
+        while *p < toks.len() && toks[*p] != Tok::Punct('}') {
+            let p0 = *p;
+            match (&toks[p0], toks.get(p0 + 1)) {
+                (Tok::Ident(k), Some(Tok::Punct('('))) if k == "if" => {
+                    *p += 2;
+                    let t = self.expr(toks, p, &mut out)?;
+                    if toks.get(*p) != Some(&Tok::Punct(')')) {
+                        return Err("mod code: if (… without its )".into());
                     }
-                    let v = self.builtin_var(&n)?;
-                    out.push(Ins::Ref(asm::word(self.bytecode, Op::Pop, ty::VAR, t, asm::SELF), Ref::Var(v, 0xA0)));
+                    *p += 1;
+                    out.push(Ins::Raw(vec![asm::word(self.bytecode, Op::Conv, t, ty::BOOLEAN, 0)]));
+                    if toks.get(*p) != Some(&Tok::Punct('{')) {
+                        return Err("mod code: if needs { }".into());
+                    }
+                    *p += 1;
+                    let body = self.statements(toks, p)?;
+                    if toks.get(*p) != Some(&Tok::Punct('}')) {
+                        return Err("mod code: a { without its }".into());
+                    }
+                    *p += 1;
+                    // past the body when false
+                    let words: usize = body.iter().map(|i| match i {
+                        Ins::Raw(w) => w.len(),
+                        Ins::Ref(..) => 2,
+                    }).sum();
+                    out.push(Ins::Raw(vec![asm::branch_op(self.bytecode, Op::Bf, 1 + words as u32)]));
+                    out.extend(body);
                 }
-                (Tok::Ident(_), Some(Tok::Punct('('))) => {
-                    self.expr(&toks, &mut p, &mut out)?;
-                    out.push(Ins::Raw(vec![asm::word(self.bytecode, Op::PopZ, ty::VAR, 0, 0)]));
-                }
-                (t, _) => return Err(format!("mod code: unexpected {t:?}")),
+                _ => self.statement(toks, p, &mut out)?,
             }
         }
         Ok(out)
+    }
+
+    /// One simple statement (an assignment or a call) into `out`.
+    fn statement(&mut self, toks: &[Tok], p: &mut usize, out: &mut Vec<Ins>) -> Result<()> {
+        match (&toks[*p], toks.get(*p + 1)) {
+            (Tok::Punct(';'), _) => *p += 1,
+            (Tok::Ident(n), Some(Tok::Punct('='))) => {
+                let n = n.clone();
+                *p += 2;
+                let t = self.expr(toks, p, out)?;
+                if !gms_builtins::INSTANCE.contains(&n.as_str()) {
+                    return Err(format!("mod code: {n} is not a built-in instance variable"));
+                }
+                let v = self.builtin_var(&n)?;
+                out.push(Ins::Ref(asm::word(self.bytecode, Op::Pop, ty::VAR, t, asm::SELF), Ref::Var(v, 0xA0)));
+            }
+            (Tok::Ident(_), Some(Tok::Punct('('))) => {
+                self.expr(toks, p, out)?;
+                out.push(Ins::Raw(vec![asm::word(self.bytecode, Op::PopZ, ty::VAR, 0, 0)]));
+            }
+            (t, _) => return Err(format!("mod code: unexpected {t:?}")),
+        }
+        Ok(())
     }
 
     /// One expression's code into `out`; returns its type.
@@ -805,7 +866,11 @@ impl Gms {
                     return Ok(ty::VAR);
                 }
                 if gms_builtins::GLOBAL.contains(&n.as_str()) {
-                    return Err(format!("mod code: global built-in variables ({n}) are not supported"));
+                    // (as the game's own code reads them: `pushbltn`, self, an entry as
+                    // the instance variables have)
+                    let v = self.builtin_var(&n)?;
+                    out.push(Ins::Ref(asm::word(bc, Op::PushBltn, ty::VAR, 0, asm::SELF), Ref::Var(v, 0xA0)));
+                    return Ok(ty::VAR);
                 }
                 match self.asset(&n)? {
                     Some(i) => number(&i.to_string(), out),
@@ -1100,7 +1165,7 @@ fn tokens(src: &str) -> Result<Vec<Tok>> {
                 i += 1;
             }
             out.push(Tok::Num(c[s..i].iter().collect()));
-        } else if "()=,;-".contains(ch) {
+        } else if "()=,;-{}".contains(ch) {
             out.push(Tok::Punct(ch));
             i += 1;
         } else {
@@ -1108,4 +1173,66 @@ fn tokens(src: &str) -> Result<Vec<Tok>> {
         }
     }
     Ok(out)
+}
+
+// ---- GameMaker Studio 2 (in place) ------------------------------------------------------
+
+/// A data file's chunks: name -> (data offset, size).
+fn chunks_of(d: &[u8]) -> Result<HashMap<[u8; 4], (usize, usize)>> {
+    if d.get(0..4) != Some(b"FORM") {
+        return Err("not a GameMaker: Studio data file (no FORM)".into());
+    }
+    let end = (8 + get(d, 4)? as usize).min(d.len());
+    let mut out = HashMap::new();
+    let mut o = 8;
+    while o + 8 <= end {
+        let size = get(d, o + 4)? as usize;
+        out.insert(d[o..o + 4].try_into().unwrap(), (o + 8, size));
+        o += 8 + size;
+    }
+    Ok(out)
+}
+
+/// GEN8's major version: 2 for GameMaker Studio 2 (whose data `Gms` does not read yet).
+pub fn major(d: &[u8]) -> Result<u32> {
+    let c = chunks_of(d)?;
+    let gen8 = c.get(b"GEN8").ok_or("no GEN8 chunk")?.0;
+    get(d, gen8 + 44)
+}
+
+/// Makes code entry `name` end at once, in place: its first instruction becomes `exit`
+/// (an operand after it stays: a reference's is a link of its chain, which the runner
+/// follows at load). For GameMaker Studio 2's data, whose structures `Gms` does not
+/// read; a function of a GameMaker 2.3 script is an entry of its own (`gml_Script_<name>`)
+/// whose code starts `offset` bytes into its script's. Returns whether it was found.
+pub fn exit_in_place(d: &mut [u8], name: &str) -> Result<bool> {
+    let c = chunks_of(d)?;
+    let gen8 = c.get(b"GEN8").ok_or("no GEN8 chunk")?.0;
+    let bytecode = *d.get(gen8 + 1).ok_or("GEN8 too short")? as u32;
+    if bytecode < 15 {
+        return Err(format!("bytecode version {bytecode} in a GameMaker Studio 2 game"));
+    }
+    let (code, size) = *c.get(b"CODE").ok_or("no CODE chunk")?;
+    if size == 0 {
+        return Err("the game has no bytecode (YYC)".into());
+    }
+    let n = get(d, code)? as usize;
+    for i in 0..n {
+        let e = get(d, code + 4 + 4 * i)? as usize;
+        if c_str(d, get(d, e)? as usize) != name.as_bytes() {
+            continue;
+        }
+        let start = (e as i64 + 12 + get(d, e + 12)? as i32 as i64 + get(d, e + 16)? as i64) as usize;
+        let first = get(d, start)?;
+        let (len, reference) = asm::decode(bytecode, first);
+        d[start..start + 4].copy_from_slice(&asm::EXIT.to_le_bytes());
+        // (the rest of a longer instruction: as many more exits, or its reference as it is)
+        if !reference {
+            for k in (4..len).step_by(4) {
+                d[start + k..start + k + 4].copy_from_slice(&asm::EXIT.to_le_bytes());
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }

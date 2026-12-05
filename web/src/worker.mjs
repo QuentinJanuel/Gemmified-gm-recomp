@@ -196,11 +196,16 @@ function handleInput(data) {
     input.mouse(data.x, data.y, data.buttons, data.t);
   } else if (data.type === 'pad') {
     input.pad(data.index, data.connected, data.buttons, data.lt, data.rt, data.lx, data.ly, data.rx, data.ry);
+  } else if (data.type === 'speed') {
+    input.speed(data.value);
+  } else if (data.type === 'rapid') {
+    // (keys as KeyboardEvent.code)
+    input.rapid(data.keys.map((c) => KEYS[c]?.[0]).filter(Boolean), data.frames);
   }
 }
 
 self.onmessage = async ({ data }) => {
-  if (data.type === 'key' || data.type === 'mouse' || data.type === 'pad') return handleInput(data);
+  if (data.type === 'key' || data.type === 'mouse' || data.type === 'pad' || data.type === 'speed' || data.type === 'rapid') return handleInput(data);
   if (data.type === 'state') return handleState(data);
   if (data.type === 'flush') return flushSaves().then(() => self.postMessage({ type: 'flushed', id: data.id }));
   if (data.statePort) {

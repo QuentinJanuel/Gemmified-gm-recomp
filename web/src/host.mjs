@@ -4,6 +4,7 @@
 
 import { asset } from './asset.mjs';
 import { D3DGL } from './gpu.mjs';
+import { keyTools } from './keytools.mjs';
 
 // (crates/web/src/lib.rs GLUE_FUNCS; nop64 is 64-bit code's no-op function)
 const GLUE_FUNCS = ['g2r', 'r2g', 'fill', 'get', 'set', 'size', 'grow', 'vget', 'vset', 'call', 'gcopy', 'rget', 'rset', 'get64', 'set64', 'call64', 'nop64'];
@@ -72,6 +73,11 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
   let gpu = null;
   let glue;
   let startReal;
+  // The game's speed (the Game speed mod): real time follows the guest's clock from
+  // `baseClock` (at startReal) on at `speed` times its pace.
+  let speed = 1;
+  let baseClock = 0;
+  let lastClock = 0;
   // Wall-clock cost of each frame: from the guest resuming after one Present to the
   // next (the wait for the frame's time, and the event loop, are not counted).
   const frameMs = [];
@@ -109,7 +115,7 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
       const interval = t - lastPresentReal;
       win.intervals.push(interval);
       // later than half a frame beyond the guest's own frame time
-      const target = clockMs - lastClockMs;
+      const target = (clockMs - lastClockMs) / speed;
       if (target > 0 && interval > target * 1.5) win.late++;
       // monitor: frames that took long or reached the screen late (the frame number
       // is the one being presented), with where the time went
@@ -152,13 +158,27 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
   // the guest just early enough for the next one; 'asap' shows each frame when it is
   // done and resumes the guest at the frame's time.
   // A loaded save state moves the guest's clock to the state's time: pacing starts over
-  // from there.
+  // from there. At another speed, a guest millisecond takes 1/speed real ones (a game
+  // made faster than the browser can run it runs as fast as it can).
   let clockMoved = () => {};
   const due = (clockMs) => {
     const now = performance.now();
+    lastClock = clockMs;
     // more than 250 ms behind (a long load, a hidden tab): start over from now
-    if (startReal === undefined || now - (startReal + clockMs) > 250) startReal = now - clockMs;
-    return startReal + clockMs;
+    if (startReal === undefined || now - (startReal + (clockMs - baseClock) / speed) > 250) {
+      startReal = now;
+      baseClock = clockMs;
+    }
+    return startReal + (clockMs - baseClock) / speed;
+  };
+  const setSpeed = (s) => {
+    if (!(s > 0)) return;
+    // real time goes on from where the guest is
+    if (startReal !== undefined) {
+      startReal += (lastClock - baseClock) / speed;
+      baseClock = lastClock;
+    }
+    speed = s;
   };
   // functions this session needed that the profile lacked, handed out from `sent` on
   let sent = 0;
@@ -341,15 +361,16 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
         lastFrameAt = t;
       };
       const runNow = () => {
-        if (!displayStep || frameStep > displayStep - 1) return false;
+        if (!displayStep || frameStep / speed > displayStep - 1) return false;
         const now = performance.now();
         const nextDisplay = lastFrameAt + Math.ceil((now - lastFrameAt) / displayStep) * displayStep;
         return due(shownClock + frameStep) < nextDisplay - 2;
       };
-      // (frames in a row run without yielding, at most 4: input still arrives)
+      // (frames in a row run without yielding, at most 4, more when the game is made
+      // faster: input still arrives)
       let unshown = 0;
       const resume = () => {
-        if (gated && unshown < 4 && runNow()) {
+        if (gated && unshown < 4 * Math.max(1, Math.ceil(speed)) && runNow()) {
           unshown++;
           return wakeUp();
         }
@@ -415,7 +436,7 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
         const frame = show(clockMs, x, y, w, h, dw, dh, busy);
         if (onFrame) await onFrame(frame, gpu);
         // Yield even when not waiting: the canvas shows the frame and input arrives.
-        const resumeAt = !pace ? 0 : pacing === 'jit' ? at + step - Math.min(step, estimate() + MARGIN_MS) : at;
+        const resumeAt = !pace ? 0 : pacing === 'jit' ? at + step / speed - Math.min(step / speed, estimate() + MARGIN_MS) : at;
         await wake(resumeAt);
         resumed = performance.now();
       });
@@ -424,6 +445,8 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
 
   // Key events the page writes to a shared ring as they happen (see index.html):
   // read at the guest's every message poll, also while the worker blocks in a wait.
+  // Rapid fire and jump cancel press keys on the game's frames (keytools.mjs).
+  const tools = keyTools((vk, scan, down) => rt.exports.input_key(vk, scan, down ? 1 : 0));
   const keyRing = inputRing && { idx: new Int32Array(inputRing, 0, 2), ev: new Int32Array(inputRing, 8, 256 * 3), when: new Float64Array(inputRing, 8 + 256 * 12, 256) };
   let systemDll = null;
   // The save or load asked for: {resolve, reject, state (a load's)}.
@@ -487,14 +510,16 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
       mem().set(systemDll, out);
       systemDll = null;
     },
-    input_drain() {
+    input_drain(frame) {
+      // what the page's tools press now (keytools.mjs), then the page's keys
+      tools.tick(frame >>> 0);
       if (!keyRing) return;
       const w = Atomics.load(keyRing.idx, 0);
       for (let r = Atomics.load(keyRing.idx, 1); r !== w; r = (r + 1) | 0) {
         const k = (r & 255) * 3;
-        const down = keyRing.ev[k + 2];
+        const [vk, scan, down] = [keyRing.ev[k], keyRing.ev[k + 1], keyRing.ev[k + 2]];
         if (down) pendingInputs.push(keyRing.when[r & 255]);
-        rt.exports.input_key(keyRing.ev[k], keyRing.ev[k + 1], down);
+        if (!tools.key(vk, scan, down)) rt.exports.input_key(vk, scan, down);
       }
       Atomics.store(keyRing.idx, 1, w);
     },
@@ -604,7 +629,8 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
     },
     state_loaded(clockMs) {
       const anchor = () => {
-        startReal = performance.now() - clockMs;
+        startReal = performance.now();
+        baseClock = clockMs;
         prevClock = clockMs;
         lastClockMs = clockMs;
         clockMoved(clockMs);
@@ -863,6 +889,10 @@ export async function runGame({ runtimeBytes, files, exe, frames = 0, trace = fa
         if (when) pendingInputs.push(when);
         x.input_mouse(mx | 0, my | 0, buttons);
       },
+      // the Game speed mod: the game runs at `s` times its speed
+      speed: (s) => setSpeed(s),
+      // the Rapid fire mod: these keys (virtual-key codes), held, pressed every `frames` frames
+      rapid: (vks, frames) => tools.setRapid(vks, frames),
       pad: (i, connected, buttons, lt, rt, lx, ly, rx, ry) => x.input_pad(i, connected ? 1 : 0, buttons, lt | (rt << 8), lx, ly, rx, ry),
       // Files another copy of the game wrote ([{path (as stored), data: Uint8Array | null}]),
       // written at the guest's next input poll.

@@ -4,6 +4,7 @@
 // allows (`applies`, from the manifest's engine) and keeps each game's choices.
 
 import { asset } from './asset.mjs';
+import { KEYS } from './keys.mjs';
 
 // Fangame.ModLoader edits GameMaker 8 games and GameMaker: Studio games that keep their
 // bytecode (not YYC); these mods do GameMaker 8 and GameMaker: Studio 1.4 (crates/gmmod
@@ -11,11 +12,15 @@ import { asset } from './asset.mjs';
 const gm8 = (e) => e?.kind === 'gm80' || e?.kind === 'gm81';
 const gmsVm = (e) => e?.kind === 'gms' && !e.yyc && (e.version?.[0] ?? 1) < 2;
 const modLoader = (e) => gm8(e) || gmsVm(e);
+// GameMaker Studio 2 games that keep their bytecode: changes in place only (GodMode)
+const gms2Vm = (e) => e?.kind === 'gms' && !e.yyc && (e.version?.[0] ?? 1) >= 2;
 
 /**
- * id: the mod (crates/gmmod `apply`); options: {key, label, type 'bool' | 'number' | 'text',
- * default, applies?}; files: what it needs from /mods/<id>/. A `page` mod changes no files:
- * the page around the game does it (player.mjs).
+ * id: the mod (crates/gmmod `apply`); options: {key, label, type 'bool' | 'number' | 'text' |
+ * 'key' (a KeyboardEvent.code; crates/gmmod gets its virtual-key code), default, applies?};
+ * files: what it needs from /mods/<id>/. A `page` mod changes no files: the page around the
+ * game does it (player.mjs), with settings of its own the page keeps (`tools`: a button
+ * while the game plays).
  */
 export const MODS = [
   {
@@ -33,6 +38,37 @@ export const MODS = [
     about: 'Buttons on the screen that press keys, for phones and tablets (touchkeys.mjs). Their layout, how many there are and the key each presses are yours to set (the Buttons button), kept in this browser for every game.',
     applies: (e) => !!e,
     page: true,
+    options: [],
+    files: [],
+  },
+  {
+    id: 'Speed',
+    name: 'Game speed',
+    about: 'The game runs faster or slower, 0.05 to 20 times its speed, its sound too (higher or lower). The Speed button sets it while the game plays; kept in this browser for every game.',
+    applies: (e) => !!e,
+    page: true,
+    tools: true,
+    options: [],
+    files: [],
+  },
+  {
+    id: 'RapidFire',
+    name: 'Rapid fire',
+    about: 'Keys you choose, held, are pressed again and again: every so many of the game\'s frames (the Rapid fire button; kept in this browser for every game).',
+    applies: (e) => !!e,
+    page: true,
+    tools: true,
+    options: [],
+    files: [],
+  },
+  {
+    id: 'JumpCancel',
+    name: 'Jump cancel',
+    about: "One key does an I Wanna game's two-Shift jump: the jump and Shift let go in one frame (smaller than a one-frame jump), then the second Shift let go a set number of frames later, which cuts the jump again (the sooner, the lower). The Jump cancel button sets the key and the frames; kept in this browser. GameMaker 8 only: GameMaker: Studio reads the keys once a frame, and a Shift pressed and let go in one frame is no press to it.",
+    // (any GameMaker 8 runner, a packed one too: only its keys are concerned)
+    applies: (e) => gm8(e) || e?.kind === 'gm8',
+    page: true,
+    tools: true,
     options: [],
     files: [],
   },
@@ -100,10 +136,18 @@ export const MODS = [
     files: [],
   },
   {
+    id: 'Teleport',
+    name: 'Teleport',
+    about: 'A key puts the player where the mouse pointer is (added to the player object\'s Step event).',
+    applies: modLoader,
+    options: [{ key: 'Key', label: 'Key', type: 'key', default: 'KeyT' }],
+    files: [],
+  },
+  {
     id: 'GodMode',
     name: 'GodMode',
     about: 'The player cannot die (the kill script returns at once).',
-    applies: modLoader,
+    applies: (e) => modLoader(e) || gms2Vm(e),
     options: [],
     files: [],
   },
@@ -211,7 +255,13 @@ async function patchFiles(files, manifest, mods, print) {
     for (const b of bufs) if (b) x.dealloc(b[0], b[1]);
     return r;
   };
-  if (call(x.begin, JSON.stringify({ engine: manifest.engine, entry: manifest.entry, mods })) !== 0) throw new Error('mods: bad request');
+  // (a key option goes as its Windows virtual-key code)
+  const keyed = mods.map((m) => {
+    const config = { ...m.config };
+    for (const o of MODS.find((d) => d.id === m.id)?.options ?? []) if (o.type === 'key' && typeof config[o.key] === 'string') config[o.key] = KEYS[config[o.key]]?.[0] ?? 0;
+    return { ...m, config };
+  });
+  if (call(x.begin, JSON.stringify({ engine: manifest.engine, entry: manifest.entry, mods: keyed })) !== 0) throw new Error('mods: bad request');
   // The files a mod may change: the exe and the data file.
   const wanted = [manifest.entry, manifest.engine?.data_file].filter((p) => p && !p.startsWith('embedded@'));
   for (const [path, data] of files) if (wanted.some((w) => same(w, path))) call(x.add_file, path, data);

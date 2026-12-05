@@ -6,6 +6,7 @@
 pub mod ty {
     pub const DOUBLE: u32 = 0;
     pub const INT32: u32 = 2;
+    pub const BOOLEAN: u32 = 4;
     pub const VAR: u32 = 5;
     pub const INT16: u32 = 0xF;
 }
@@ -22,7 +23,11 @@ pub enum Op {
     PushI,
     PopZ,
     B,
+    /// branch if false
+    Bf,
     Push,
+    /// push of a built-in global variable (`pushbltn`; `push` before bytecode 15)
+    PushBltn,
     Call,
 }
 
@@ -37,7 +42,9 @@ impl Op {
             PushI => if new { 0x84 } else { 0xC0 },
             PopZ => if new { 0x9E } else { 0x9F },
             B => if new { 0xB6 } else { 0xB7 },
+            Bf => if new { 0xB8 } else { 0xB9 },
             Push => 0xC0,
+            PushBltn => if new { 0xC3 } else { 0xC0 },
             Call => if new { 0xD9 } else { 0xDA },
         }
     }
@@ -51,9 +58,17 @@ pub fn word(bytecode: u32, op: Op, t1: u32, t2: u32, low: u32) -> u32 {
 
 /// A branch to `words` words ahead.
 pub fn branch(bytecode: u32, words: u32) -> u32 {
-    let mask = if bytecode >= 15 { 0x007F_FFFF } else { 0x00FF_FFFF };
-    (Op::B.code(bytecode) as u32) << 24 | (words & mask)
+    branch_op(bytecode, Op::B, words)
 }
+
+/// A branch of kind `op` (B, Bf) to `words` words ahead (from the branch itself).
+pub fn branch_op(bytecode: u32, op: Op, words: u32) -> u32 {
+    let mask = if bytecode >= 15 { 0x007F_FFFF } else { 0x00FF_FFFF };
+    (op.code(bytecode) as u32) << 24 | (words & mask)
+}
+
+/// `exit` (bytecode 15 and later: `exit.i`).
+pub const EXIT: u32 = 0x9D02_0000;
 
 /// The size of the instruction whose first word is `w`, and whether its operand is a
 /// variable or function reference.

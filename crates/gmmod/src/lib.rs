@@ -132,6 +132,7 @@ pub fn apply(game: &mut Game, mods: &[Value], assets: &Assets) -> Result<Vec<Str
                     vec![format!("sprites: {}", names(&g.sprites)?), format!("objects: {}", names(&g.objects)?), format!("scripts: {}", names(&g.scripts)?)]
                 }
                 "GodMode" => mods::godmode_gm8(g)?,
+                "Teleport" => mods::teleport_gm8(g, config)?,
                 "AllowFullscreen" => mods::allow_fullscreen_gm8(g)?,
                 "CrimsonKid" => mods::crimson_kid_gm8(g, config, assets)?,
                 "DotKid" => mods::dot_kid_gm8(g, config, assets)?,
@@ -155,11 +156,21 @@ pub fn apply(game: &mut Game, mods: &[Value], assets: &Assets) -> Result<Vec<Str
             if game.engine.yyc {
                 return Err(format!("{id} does not work with YYC games (their code is compiled into the exe)"));
             }
+            let path = game.engine.data_file.clone();
+            if path.is_empty() || path.starts_with("embedded@") {
+                return Err("the game's data is inside its exe, which these mods cannot change yet".into());
+            }
+            // GameMaker Studio 2's data: changes in place only
+            if gms.is_none() && gms::major(game.files[game.index(&path).ok_or_else(|| format!("{path} is missing"))?].1.as_slice())? >= 2 {
+                let d = game.file_mut(&path).ok_or_else(|| format!("{path} is missing"))?;
+                let lines = match id {
+                    "GodMode" => mods::godmode_gms2(d)?,
+                    _ => return Err(format!("{id} does not work with GameMaker Studio 2 games yet")),
+                };
+                log.extend(lines.into_iter().map(|l| format!("{id}: {l}")));
+                continue;
+            }
             if gms.is_none() {
-                let path = game.engine.data_file.clone();
-                if path.is_empty() || path.starts_with("embedded@") {
-                    return Err("the game's data is inside its exe, which these mods cannot change yet".into());
-                }
                 let data = std::mem::take(game.file_mut(&path).ok_or_else(|| format!("{path} is missing"))?);
                 gms = Some(gms::Gms::parse(data)?);
             }
@@ -167,6 +178,7 @@ pub fn apply(game: &mut Game, mods: &[Value], assets: &Assets) -> Result<Vec<Str
             match id {
                 "_roundtrip" => Vec::new(),
                 "GodMode" => mods::godmode_gms(g)?,
+                "Teleport" => mods::teleport_gms(g, config)?,
                 "CrimsonKid" => mods::crimson_kid_gms(g, config, assets)?,
                 "DotKid" => mods::dot_kid_gms(g, config, assets)?,
                 "DbgHelper" => mods::dbg_helper_gms(g, config)?,

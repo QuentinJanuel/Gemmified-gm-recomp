@@ -129,6 +129,17 @@
       .tk-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
       .tk-field { display: flex; align-items: center; gap: 6px; color: var(--muted); }
       #touchbtn.on { border-color: var(--accent); }
+      /* the page mods' settings while a game plays (src/tools.mjs) */
+      .gt-panel { position: absolute; top: 8px; right: 8px; z-index: 7; width: min(340px, calc(100% - 16px)); display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45); font-size: 13px; }
+      .gt-panel h3 { margin: 0; font-size: 15px; }
+      .gt-row { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+      .gt-presets { display: flex; flex-wrap: wrap; gap: 4px; }
+      .gt-presets .gt-on, #bar button.on { border-color: var(--accent); }
+      .gt-num { width: 5.5em; }
+      .gt-note { color: var(--muted); font-size: 12px; }
+      .gt-keys { display: flex; flex-wrap: wrap; gap: 4px; }
+      .gt-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
+      .gt-remove { padding: 0 6px; border-radius: 999px; }
       /* save states (src/statepanel.mjs) */
       .st-panel { position: absolute; top: 12px; right: 12px; z-index: 5; width: min(420px, calc(100% - 24px)); max-height: calc(100% - 24px); display: flex; flex-direction: column; gap: 8px; padding: 12px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45); font-size: 13px; }
       .st-head { display: flex; align-items: center; justify-content: space-between; }
@@ -181,6 +192,9 @@
         <button id="keysbtn" title="Keys you press reach the game as other keys">Keys</button>
         <button id="statesbtn" title="Save states (the Save states mod)" hidden>States</button>
         <button id="touchbtn" title="Touch buttons: move them, add or remove them, choose their keys (the Touch buttons mod)" hidden>Buttons</button>
+        <button id="speedbtn" title="The game's speed (the Game speed mod)" hidden>Speed</button>
+        <button id="rapidbtn" title="Keys pressed again and again while held (the Rapid fire mod)" hidden>Rapid fire</button>
+        <button id="jumpbtn" title="One key for the two-Shift jump (the Jump cancel mod)" hidden>Jump cancel</button>
         <button id="statsbtn" title="Frame rate, frame time and input latency">Stats</button>
         <button id="logbtn">Log</button>
         <button id="fs" title="F4">Fullscreen</button>
@@ -204,6 +218,9 @@
       import { touchKeys } from './src/touchkeys.mjs';
       import { playGame } from './src/player.mjs';
       import { loadChoices, modsFor, saveChoices, selectedMods } from './src/mods.mjs';
+      import { KEYS } from './src/keys.mjs';
+      import { keyName } from './src/keymap.mjs';
+      import { jumpEditor, loadTools, rapidEditor, saveTools, speedEditor, speedText } from './src/tools.mjs';
 
       /** The mods dialog for a game; `saved()` runs after its choices were stored. */
       function openMods(slug, title, engine, saved) {
@@ -247,6 +264,14 @@
               input.type = 'checkbox';
               input.checked = !!value;
               row.append(input, o.label);
+            } else if (o.type === 'key') {
+              // a key (KeyboardEvent.code)
+              const sel = document.createElement('select');
+              for (const code of Object.keys(KEYS)) sel.append(new Option(keyName(code), code, false, code === value));
+              row.append(o.label, sel);
+              fields.push([o, sel]);
+              opts.append(row);
+              continue;
             } else {
               input.type = o.type === 'number' ? 'number' : 'text';
               if (o.type === 'number') input.step = 'any';
@@ -317,6 +342,8 @@
       // &replay=<session>: plays a recorded session again (its date, saves and input)
       // &noprofile: no translation profile (functions earlier sessions needed, translated ahead)
       // &nomods: without the mods chosen for the game (src/mods.mjs); &mods=a,b: with exactly these
+      // &speed=2 &rapid=KeyZ+KeyX:2 &jump=KeyC:1: these settings of Game speed, Rapid fire and
+      // Jump cancel (src/tools.mjs) instead of the stored ones, the mods on or not (tests)
       // ?zip=<url>: imports the game in that archive (zip, 7z or RAR) into this browser and plays it;
       // &local plays a game imported in this browser
       const q = new URLSearchParams(location.search);
@@ -496,6 +523,10 @@
         if (monitor) {
           setInterval(monitorFlush, 500);
           window.addEventListener('pagehide', monitorFlush);
+          // the keys as the page saw them, with the browser's event times (ms): `page key
+          // <code> <1 down | 0 up> <time> [repeat]` (replays take the guest's `input` lines)
+          for (const type of ['keydown', 'keyup'])
+            window.addEventListener(type, (e) => monitorSend(`page key ${e.code} ${type === 'keydown' ? 1 : 0} ${e.timeStamp.toFixed(3)}${e.repeat ? ' repeat' : ''}`), true);
         }
 
         let title = game;
@@ -614,7 +645,16 @@
         };
         const saveStates = !!modChoices.SaveStates?.on;
         let statesUi = null;
+        // the page mods' settings (src/tools.mjs)
+        const tools = loadTools();
+        const testTool = (name, f) => q.has(name) && f(q.get(name).split(':'));
+        testTool('speed', ([v]) => ((tools.speed = Number(v)), (modChoices.Speed = { on: true })));
+        testTool('rapid', ([keys, n]) => ((tools.rapid = { keys: keys.split('+'), frames: Number(n) || 2 }), (modChoices.RapidFire = { on: true })));
+        testTool('jump', ([key, n]) => ((tools.jump = { key, frames: Number(n) || 1 }), (modChoices.JumpCancel = { on: true })));
         const player = playGame({
+          speed: modChoices.Speed?.on ? tools.speed : 1,
+          rapid: modChoices.RapidFire?.on ? tools.rapid : null,
+          jumpCancel: modChoices.JumpCancel?.on ? tools.jump : null,
           game,
           local,
           canvas: screen,
@@ -693,6 +733,65 @@
           b.hidden = false;
           b.onclick = () => touch.edit();
         }
+        // The page mods set while the game plays (src/tools.mjs): a panel each, one open at a time.
+        let toolPanel = null;
+        const toolButton = (id, title, draw) => {
+          const b = document.getElementById(id);
+          b.hidden = false;
+          b.onclick = () => {
+            const was = toolPanel?.dataset.tool;
+            toolPanel?.remove();
+            toolPanel = null;
+            for (const x of document.querySelectorAll('#bar button.on')) if (x.id !== 'touchbtn') x.classList.remove('on');
+            if (was === id) return;
+            toolPanel = document.createElement('div');
+            toolPanel.className = 'gt-panel';
+            toolPanel.dataset.tool = id;
+            const h = document.createElement('h3');
+            h.textContent = title;
+            toolPanel.append(h);
+            draw(toolPanel);
+            document.getElementById('stage').append(toolPanel);
+            b.classList.add('on');
+          };
+        };
+        if (modChoices.Speed?.on) {
+          const b = document.getElementById('speedbtn');
+          b.textContent = `Speed ${speedText(tools.speed)}`;
+          toolButton('speedbtn', 'Game speed', (el) =>
+            speedEditor(el, {
+              value: tools.speed,
+              onChange: (v) => {
+                tools.speed = v;
+                saveTools(tools);
+                player.setSpeed(v);
+                b.textContent = `Speed ${speedText(v)}`;
+              },
+            }),
+          );
+        }
+        if (modChoices.RapidFire?.on)
+          toolButton('rapidbtn', 'Rapid fire', (el) =>
+            rapidEditor(el, {
+              value: tools.rapid,
+              onChange: (v) => {
+                tools.rapid = v;
+                saveTools(tools);
+                player.setRapid(v);
+              },
+            }),
+          );
+        if (modChoices.JumpCancel?.on)
+          toolButton('jumpbtn', 'Jump cancel', (el) =>
+            jumpEditor(el, {
+              value: tools.jump,
+              onChange: (v) => {
+                tools.jump = v;
+                saveTools(tools);
+                player.setJumpCancel(v);
+              },
+            }),
+          );
         // &keytest=ms:code:1|0,...: real key events at those times (tests of the input path)
         for (const k of (q.get('keytest') ?? '').split(',').filter(Boolean)) {
           const [ms, code, down] = k.split(':');
