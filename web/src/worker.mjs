@@ -1,7 +1,7 @@
 // The guest's main thread: fetches the runtime and the game files, then runs the game.
 // Messages to the page: {type: 'log', line} and {type: 'done', status}.
 import { asset } from './asset.mjs';
-import { GL_OPTIONS } from './gpu.mjs';
+import { glContext } from './gpu.mjs';
 import { runGame } from './host.mjs';
 import { KEYS } from './keys.mjs';
 import { applySaves, loadGame, loadProfile, loadSaves, openSaves, storeProfile, storeSaves } from './saves.mjs';
@@ -29,6 +29,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 'files'}). Both copies keep states the other made: a save then writes into fresh memory,
 // never into a state's buffers.
 let game = null;
+// The game's written files stored now ({type: 'flush', id} from the page, which stops the
+// game next): answered {type: 'flushed', id} once they are (or a frame has not come).
+let flushSaves = () => Promise.resolve();
 let store = null;
 let storeSeq = 0;
 const storeCalls = new Map();
@@ -192,12 +195,18 @@ function handleInput(data) {
     input.mouse(data.x, data.y, data.buttons, data.t);
   } else if (data.type === 'pad') {
     input.pad(data.index, data.connected, data.buttons, data.lt, data.rt, data.lx, data.ly, data.rx, data.ry);
+  } else if (data.type === 'speed') {
+    input.speed(data.value);
+  } else if (data.type === 'rapid') {
+    // (keys as KeyboardEvent.code)
+    input.rapid(data.keys.map((c) => KEYS[c]?.[0]).filter(Boolean), data.frames);
   }
 }
 
 self.onmessage = async ({ data }) => {
-  if (data.type === 'key' || data.type === 'mouse' || data.type === 'pad') return handleInput(data);
+  if (data.type === 'key' || data.type === 'mouse' || data.type === 'pad' || data.type === 'speed' || data.type === 'rapid') return handleInput(data);
   if (data.type === 'state') return handleState(data);
+  if (data.type === 'flush') return flushSaves().then(() => self.postMessage({ type: 'flushed', id: data.id }));
   if (data.statePort) {
     store = data.statePort;
     store.onmessage = ({ data: r }) => {
@@ -223,7 +232,7 @@ self.onmessage = async ({ data }) => {
     runtime.catch(() => {}); // (awaited below)
     // Creating the WebGL context blocks this thread (seconds in a browser that has not
     // used WebGL yet): it is done while the downloads are under way.
-    const warmGl = () => canvas?.getContext('webgl2', GL_OPTIONS);
+    const warmGl = () => canvas && glContext(canvas);
     let manifest;
     let downloaded;
     const t0 = performance.now();
@@ -353,6 +362,18 @@ self.onmessage = async ({ data }) => {
         .catch((e) => post(`storing the translation profile failed: ${e}`));
     };
     let saving = Promise.resolve();
+    // (the runtime hands them over at the end of the next frame)
+    const frameWaiters = [];
+    flushSaves = async () => {
+      if (input && active) {
+        input.flushSaves();
+        await new Promise((r) => {
+          frameWaiters.push(r);
+          setTimeout(r, 1000);
+        });
+      }
+      await saving;
+    };
     const onSave = (changes) => {
       // (a standby copy's own writes stay with it: the playing copy's are the game's)
       if (!active) return;
@@ -364,6 +385,7 @@ self.onmessage = async ({ data }) => {
     const want = new Set(capture);
     // Scripted input for tests: [frame, code, down] applied after that frame.
     const onFrame = async (frame, gpu) => {
+      for (const r of frameWaiters.splice(0)) r();
       for (const [f, code, a, b, c] of script) {
         if (f !== frame) continue;
         if (code === 'mouse') handleInput({ type: 'mouse', x: a, y: b, buttons: c });
@@ -411,7 +433,7 @@ self.onmessage = async ({ data }) => {
     await profileSaving;
     self.postMessage({ type: 'done', status });
   } catch (e) {
-    post(`error: ${e && e.stack ? e.stack : e}`);
+    post(`error: ${e}${e?.stack && !e.stack.includes(String(e?.message)) ? `\n${e.stack}` : ''}`);
     self.postMessage({ type: 'done', status: -1 });
   }
 };

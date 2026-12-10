@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn gpu_shader_delete(id: u32);
     fn gpu_blit(src: u32, sx: i32, sy: i32, sw: i32, sh: i32, dst: u32, dx: i32, dy: i32, dw: i32, dh: i32, linear: u32);
     fn gpu_read_target(id: u32, w: u32, h: u32, dst: u32, pitch: u32);
+    fn gpu_target_save(id: u32, w: u32, h: u32, out: *mut u8, len: usize) -> u32;
+    fn gpu_target_restore(id: u32, w: u32, h: u32, data: *const u8, len: usize);
     /// Shows the frame; may suspend the guest until it is time for the next one.
     fn gpu_present(clock_ms: f64, x: i32, y: i32, w: i32, h: i32, dst_w: u32, dst_h: u32);
     /// Holds the guest until real time reaches its clock (may suspend it).
@@ -102,8 +104,9 @@ unsafe extern "C" {
     /// Starts fetching the MIDI SoundFont; it arrives through `soundfont_add`.
     fn soundfont_request();
     /// Hands over the key events the page wrote to the shared input ring since the
-    /// last call (through `input_key`).
-    fn input_drain();
+    /// last call (through `input_key`), and those the page's tools press at `frame`
+    /// (frames presented so far): rapid fire, jump cancel.
+    fn input_drain(frame: u32);
 }
 
 /// Hands the game's file changes to the page (web/src/host.mjs `onSave`): per entry
@@ -170,6 +173,12 @@ impl runtime::hle::gpu::Gpu for WebGpu {
     }
     fn read_target(&mut self, id: u32, w: u32, h: u32, dst: u32, pitch: u32) {
         unsafe { gpu_read_target(id, w, h, dst, pitch) }
+    }
+    fn target_save(&mut self, id: u32, w: u32, h: u32, out: &mut [u8]) -> bool {
+        unsafe { gpu_target_save(id, w, h, out.as_mut_ptr(), out.len()) != 0 }
+    }
+    fn target_restore(&mut self, id: u32, w: u32, h: u32, data: &[u8]) {
+        unsafe { gpu_target_restore(id, w, h, data.as_ptr(), data.len()) }
     }
     fn texture_delete(&mut self, id: u32) {
         unsafe { gpu_texture_delete(id) }
@@ -245,6 +254,8 @@ struct State {
     input: Vec<runtime::InputEvent>,
     /// Files another copy of the game wrote (`fs_put`), for the next input poll.
     files: Vec<(String, Option<Vec<u8>>)>,
+    /// The page asked for the game's written files at the next frame (`saves_flush`).
+    flush: bool,
     glue: Option<Glue>,
     fs: Option<MemFs>,
     started: Option<engine::Started>,
@@ -265,7 +276,7 @@ struct State {
     args: String,
 }
 
-static mut STATE: State = State { input: Vec::new(), files: Vec::new(), engine: None, glue: None, fs: None, started: None, guest_bytes: 0, soundfont_requested: false, soundfont: None, replay: std::collections::VecDeque::new(), drained: (u64::MAX, 0), waited: false, polls: 0, nop64: 0, args: String::new() };
+static mut STATE: State = State { input: Vec::new(), files: Vec::new(), flush: false, engine: None, glue: None, fs: None, started: None, guest_bytes: 0, soundfont_requested: false, soundfont: None, replay: std::collections::VecDeque::new(), drained: (u64::MAX, 0), waited: false, polls: 0, nop64: 0, args: String::new() };
 
 #[allow(static_mut_refs)]
 fn state() -> &'static mut State {
@@ -414,7 +425,7 @@ impl Machine for Web {
             st.drained = (frame, clock_us);
             st.waited = false;
             st.polls = 0;
-            unsafe { input_drain() };
+            unsafe { input_drain(frame as u32) };
         }
         let mut out = std::mem::take(&mut state().input);
         // a replayed session: each event at the poll it was taken at
@@ -429,6 +440,9 @@ impl Machine for Web {
     }
     fn take_files(&mut self) -> Vec<(String, Option<Vec<u8>>)> {
         std::mem::take(&mut state().files)
+    }
+    fn take_flush(&mut self) -> bool {
+        std::mem::take(&mut state().flush)
     }
     fn slack_ms(&mut self, clock_us: u64) -> f64 {
         unsafe { gpu_slack(clock_us as f64 / 1000.0) }
@@ -519,6 +533,8 @@ impl Machine for Web {
         if unsafe { state_memory(flat.as_ptr(), clear.len()) } == 1 { Ok(()) } else { Err("the state's memory could not be written".into()) }
     }
     fn state_loaded(&mut self) {
+        // (the keys held when it takes over came in while it waited)
+        state().waited = true;
         let ms = self.engine_ref().process().clock_us as f64 / 1000.0;
         unsafe { state_loaded(ms) }
     }
@@ -1070,6 +1086,12 @@ pub extern "C" fn state_request(op: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn input_key(vk: u32, scan: u32, down: u32) {
     state().input.push(runtime::InputEvent::Key { vk: vk as u8, scan: scan as u16, down: down != 0 });
+}
+
+/// Hands the files the game wrote to the page at the end of the next frame (`Host::take_flush`).
+#[unsafe(no_mangle)]
+pub extern "C" fn saves_flush() {
+    state().flush = true;
 }
 
 /// A file another copy of the game wrote (path as stored, from `alloc`; contents from

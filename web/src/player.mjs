@@ -3,9 +3,16 @@
 // own, or a site that embeds the player) does the rest: layout, buttons, saves.
 
 import { KEYS } from './keys.mjs';
+import { JUMP_CANCEL } from './keytools.mjs';
 
 /** Keys the page keeps from the browser while a game plays (the game needs them). */
 const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|Digit|Escape|Numpad|Page|Home|End|Insert|Delete)/;
+
+const clampVolume = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) : 1);
+/** The game speeds the player takes (the Game speed mod). */
+export const SPEED_MIN = 0.05;
+export const SPEED_MAX = 20;
+const clampSpeed = (v) => (Number.isFinite(+v) && +v > 0 ? Math.min(SPEED_MAX, Math.max(SPEED_MIN, +v)) : 1);
 
 /**
  * Starts `game` in `canvas` (not yet transferred to a worker).
@@ -17,6 +24,16 @@ const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|D
  * @param {Record<string, () => void>} [o.pageKeys]  keys the page handles itself, never sent to the game
  * @param {number} [o.epoch]  the date the game sees (Unix seconds; default now)
  * @param {boolean} [o.persist]  keep the game's saves in this browser (default true)
+ * @param {number} [o.volume]  the sound's volume, 0 to 1 (default 1; setVolume changes it)
+ * @param {number} [o.speed]  the game's speed, SPEED_MIN to SPEED_MAX times its own (the
+ *   Game speed mod; default 1; setSpeed changes it). Its sound plays as fast (higher or lower).
+ * @param {{keys: string[], frames: number}} [o.rapid]  rapid fire (the Rapid fire mod): these
+ *   game keys (KeyboardEvent.code, after the key map), held, are pressed every `frames`
+ *   frames (2 or more); setRapid changes it
+ * @param {{key: string, frames: number}} [o.jumpCancel]  jump cancel (the Jump cancel mod):
+ *   `key` (KeyboardEvent.code, a key you press; not sent to the game) does what two Shift
+ *   keys do by hand in an I Wanna game, the second Shift let go `frames` frames after the
+ *   jump (keytools.mjs); setJumpCancel changes it
  * @param {boolean} [o.saveStates]  save states (state-store.mjs): the returned `states`
  *   saves and loads them (statepanel.mjs is a page's list of them)
  * @param {boolean} [o.instantLoad]  with save states: a second copy of the game waits,
@@ -32,11 +49,14 @@ const GAME_KEYS = /^(Arrow|Space|Tab|Backspace|F\d|Enter|Shift|Control|Alt|Key|D
  * '' for OK, Yes or Ignore, null to cancel, for No or Abort; the browser's
  * alert/prompt/confirm without it).
  * onStateStored(slot, error) (a save state is in the browser's storage, or could not be).
- * @returns {{worker: Worker, setKeymap(map): void, soundStats(): Promise<string | null>, stop(): void, states: object | null}}
+ * @returns {{worker: Worker, setKeymap(map): void, setVolume(v: number): void, setSpeed(v: number): void, setRapid(r): void, setJumpCancel(j): void, soundStats(): Promise<string | null>, flushSaves(): Promise<void>, stop(): void, states: object | null}}
  */
 export function playGame(o) {
   const { game, local = false, canvas, pageKeys = {} } = o;
   let keymap = o.keymap ?? {};
+  let speed = clampSpeed(o.speed ?? 1);
+  let rapid = o.rapid ?? null;
+  let jumpCancel = o.jumpCancel ?? null;
   const listeners = [];
   const listen = (target, type, f) => {
     target.addEventListener(type, f);
@@ -56,33 +76,51 @@ export function playGame(o) {
 
   // Sound starts with the first user gesture (browser autoplay rules); o.audio starts it
   // without one (tests, with autoplay allowed). Each copy has its ring; the one playing is
-  // heard.
+  // heard, through `gain` (the volume).
   let ctx = null;
+  let gain = null;
+  let volume = clampVolume(o.volume ?? 1);
   let audioStarted = false;
+  // (the worklet's script loaded: its nodes can be made)
+  let workletReady = false;
   const latency = () => Math.max(0.015, (ctx.baseLatency || 0) + 0.01); // as low as the system allows
   const attachAudio = (c) => {
-    if (!ctx || c.node || !c.audio) return;
+    if (!ctx || !workletReady || c.node || !c.audio) return;
     // the queue starts at what the system's audio period needs (see the worklet)
-    c.node = new AudioWorkletNode(ctx, 'ring-player', { outputChannelCount: [2], processorOptions: { sab: c.audio.sab, frames: c.audio.frames, latency: latency() } });
-    if (c === cur) c.node.connect(ctx.destination);
+    c.node = new AudioWorkletNode(ctx, 'ring-player', { outputChannelCount: [2], processorOptions: { sab: c.audio.sab, frames: c.audio.frames, latency: latency(), speed } });
+    if (c === cur) c.node.connect(gain);
     // Skip what piled up before the user enabled sound.
     const idx = new Int32Array(c.audio.sab, 0, 2);
     Atomics.store(idx, 1, Atomics.load(idx, 0));
   };
   const startAudio = async () => {
+    // A touch's pointerdown is no user gesture to the browser (its pointerup and touchend
+    // are): a context made then waits, suspended, and the next gesture resumes it.
+    if (ctx?.state === 'suspended') return void ctx.resume().catch(() => {});
     if (audioStarted || !cur?.audio) return;
     audioStarted = true;
     try {
       ctx = new AudioContext({ sampleRate: cur.audio.rate, latencyHint: 0.005 });
+      gain = new GainNode(ctx, { gain: volume });
+      gain.connect(ctx.destination);
+      ctx.onstatechange = () => o.onSoundPending?.(ctx.state === 'suspended');
       await ctx.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url));
+      workletReady = true;
       for (const c of copies) attachAudio(c);
-      o.onSoundPending?.(false);
+      o.onSoundPending?.(ctx.state === 'suspended');
     } catch (e) {
       audioStarted = false;
       o.onLog?.(`audio failed: ${e}`);
     }
   };
-  for (const t of ['pointerdown', 'keydown']) listen(window, t, startAudio);
+  for (const t of ['pointerdown', 'pointerup', 'touchend', 'keydown']) listen(window, t, startAudio);
+  // flushSaves's waiting calls, by id; save states made and not yet stored (a big one
+  // takes seconds to compress), and who waits for them
+  const flushes = new Map();
+  let flushId = 0;
+  let storing = 0;
+  const stored = [];
+
   const soundStats = () => {
     const audioNode = cur?.node;
     const audio = cur?.audio;
@@ -151,20 +189,23 @@ export function playGame(o) {
     const sab = new SharedArrayBuffer(8 + 256 * 12 + 256 * 8);
     return { sab, idx: new Int32Array(sab, 0, 2), ev: new Int32Array(sab, 8, 256 * 3), when: new Float64Array(sab, 8 + 256 * 12, 256) };
   };
+  const ringPut = (c, a, b, d, when) => {
+    const { idx, ev, when: times } = c.ring;
+    const wr = Atomics.load(idx, 0);
+    if (((wr - Atomics.load(idx, 1)) | 0) >= 256) return; // the guest is not reading
+    const i = wr & 255;
+    ev.set([a, b, d], i * 3);
+    times[i] = when ?? performance.timeOrigin + performance.now();
+    Atomics.store(idx, 0, (wr + 1) | 0);
+  };
   const sendKeyTo = (c, code, down, numlock, when) => {
     const k = KEYS[code];
     if (!k || !c) return;
     // (the keys this copy has down: released when it stops playing)
     if (down) c.down.set(code, numlock);
     else c.down.delete(code);
-    const { idx, ev, when: times } = c.ring;
-    const wr = Atomics.load(idx, 0);
-    if (((wr - Atomics.load(idx, 1)) | 0) >= 256) return; // the guest is not reading
-    const i = wr & 255;
     // the NumLock state decides what the keypad sends (see the runtime's numpad_key)
-    ev.set([k[0], k[1] | (numlock ? 0x200 : 0), down ? 1 : 0], i * 3);
-    times[i] = when ?? performance.timeOrigin + performance.now();
-    Atomics.store(idx, 0, (wr + 1) | 0);
+    ringPut(c, k[0], k[1] | (numlock ? 0x200 : 0), down ? 1 : 0, when);
   };
   const sendKey = (code, down, numlock, when) => sendKeyTo(cur, code, down, numlock, when);
 
@@ -208,6 +249,9 @@ export function playGame(o) {
       { ...init, role, canvas: offscreen, inputRing: c.ring.sab, statePort: port, capture: main ? o.capture ?? [] : [], script: main ? o.script ?? [] : [], monitor: o.monitor ?? false, replay: main ? o.replay ?? null : null },
       port ? [offscreen, port] : [offscreen],
     );
+    // (the tools: the game's speed and rapid fire)
+    if (speed !== 1) w.postMessage({ type: 'speed', value: speed });
+    if (rapid) w.postMessage({ type: 'rapid', keys: rapid.keys ?? [], frames: rapid.frames });
     copies.push(c);
     return c;
   };
@@ -260,7 +304,7 @@ export function playGame(o) {
         if (k === c) {
           const idx = new Int32Array(k.audio.sab, 0, 2);
           Atomics.store(idx, 1, Atomics.load(idx, 0));
-          k.node.connect(ctx.destination);
+          k.node.connect(gain);
         }
       }
     }
@@ -321,6 +365,10 @@ export function playGame(o) {
       case 'saved':
         if (playing) o.onSaved?.();
         break;
+      case 'flushed':
+        flushes.get(data.id)?.();
+        flushes.delete(data.id);
+        break;
       case 'prompt':
         answerPrompt(data);
         break;
@@ -328,6 +376,8 @@ export function playGame(o) {
         answer(data);
         break;
       case 'state-stored':
+        storing = Math.max(0, storing - 1);
+        if (!storing) for (const r of stored.splice(0)) r();
         o.onStateStored?.(data.slot, data.ok ? null : data.error);
         break;
       case 'files':
@@ -360,7 +410,11 @@ export function playGame(o) {
     /** The game's states: [{slot, time, bytes, stored, thumb (Blob | null)}]. */
     list: () => call(store, { op: 'list', game }),
     /** Saves the game as it is at the end of its next frame into `slot` (resolves once made). */
-    save: (slot) => call(cur.w, { type: 'state', op: 'save', slot }),
+    save: (slot) =>
+      call(cur.w, { type: 'state', op: 'save', slot }).then((r) => {
+        storing++;
+        return r;
+      }),
     /** Goes back to the state in `slot` (at once with instant loads, once the standby waits there). */
     load: async (slot) => {
       const version = versions.get(slot) ?? 0;
@@ -388,6 +442,12 @@ export function playGame(o) {
       if (page) {
         e.preventDefault();
         if (type === 'keydown' && !e.repeat) page();
+        return;
+      }
+      // jump cancel's key, never sent to the game (keytools.mjs)
+      if (jumpCancel?.key === e.code) {
+        e.preventDefault();
+        if (type === 'keydown' && !e.repeat && cur) ringPut(cur, JUMP_CANCEL, Math.max(1, Math.round(jumpCancel.frames) || 1), e.getModifierState?.('NumLock') ? 1 : 0, performance.timeOrigin + e.timeStamp);
         return;
       }
       const target = keymap[e.code] ?? e.code;
@@ -459,8 +519,48 @@ export function playGame(o) {
     setKeymap(map) {
       keymap = map ?? {};
     },
+    /** The sound's volume: 0 (silent) to 1 (as the game plays it). */
+    setVolume(v) {
+      volume = clampVolume(v);
+      if (gain) gain.gain.setTargetAtTime(volume, ctx.currentTime, 0.015);
+    },
+    /** The game's speed: SPEED_MIN to SPEED_MAX times its own (its sound too). */
+    setSpeed(v) {
+      speed = clampSpeed(v);
+      for (const c of copies) {
+        c.w.postMessage({ type: 'speed', value: speed });
+        c.node?.port.postMessage({ speed });
+      }
+    },
+    /** Rapid fire: {keys (game keys, KeyboardEvent.code), frames}, or null for none. */
+    setRapid(r) {
+      rapid = r ?? null;
+      for (const c of copies) c.w.postMessage({ type: 'rapid', keys: rapid?.keys ?? [], frames: rapid?.frames ?? 2 });
+    },
+    /** Jump cancel: {key (KeyboardEvent.code), frames}, or null for none. */
+    setJumpCancel(j) {
+      jumpCancel = j ?? null;
+    },
     soundStats,
     states,
+    /**
+     * Stores the files the game has written (they otherwise go every half second) and the
+     * save states still being stored: before the page stops the game, so a save made just
+     * before is not lost. onSaved() comes first when there were files; resolves within
+     * about a second, or once the states are stored (at most half a minute).
+     */
+    async flushSaves() {
+      if (stopped || !cur) return;
+      const id = ++flushId;
+      await new Promise((res) => {
+        flushes.set(id, res);
+        cur.w.postMessage({ type: 'flush', id });
+        setTimeout(() => flushes.delete(id) && res(), 2000);
+      });
+      if (storing) await new Promise((res) => (stored.push(res), setTimeout(res, 30000)));
+    },
+    /** Whether save states are still being stored (flushSaves waits for them). */
+    storingStates: () => storing > 0,
     /** Stops the game and the page's listeners. */
     stop() {
       stopped = true;
